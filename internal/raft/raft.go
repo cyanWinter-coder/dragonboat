@@ -49,6 +49,9 @@ const (
 	NoNode          uint64 = 0
 	noLimit         uint64 = math.MaxUint64
 	numMessageTypes uint64 = 29
+	// maxSeenReadIndexResps caps the size of the dedup set used to ignore
+	// duplicated ReadIndexResp messages. it is pruned once the cap is hit.
+	maxSeenReadIndexResps = 4096
 )
 
 var (
@@ -215,6 +218,9 @@ type raft struct {
 	droppedReadIndexes        []pb.SystemCtx
 	droppedEntries            []pb.Entry
 	readyToRead               []pb.ReadyToRead
+	// seenReadIndexResps records ReadIndexResp contexts already handled so a
+	// duplicated response can never advance the local read state twice.
+	seenReadIndexResps        map[pb.SystemCtx]struct{}
 	prevLeader                server.LeaderInfo
 	state                     State
 	leaderTransferTarget      uint64
@@ -247,21 +253,22 @@ func newRaft(c config.Config, logdb ILogDB) *raft {
 	}
 	rl := server.NewInMemRateLimiter(c.MaxInMemLogSize)
 	r := &raft{
-		shardID:          c.ShardID,
-		replicaID:        c.ReplicaID,
-		leaderID:         NoLeader,
-		msgs:             make([]pb.Message, 0),
-		droppedEntries:   make([]pb.Entry, 0),
-		log:              newEntryLog(logdb, rl),
-		remotes:          make(map[uint64]*remote),
-		nonVotings:       make(map[uint64]*remote),
-		witnesses:        make(map[uint64]*remote),
-		electionTimeout:  c.ElectionRTT,
-		heartbeatTimeout: c.HeartbeatRTT,
-		checkQuorum:      c.CheckQuorum,
-		preVote:          c.PreVote,
-		readIndex:        newReadIndex(),
-		rl:               rl,
+		shardID:            c.ShardID,
+		replicaID:          c.ReplicaID,
+		leaderID:           NoLeader,
+		msgs:               make([]pb.Message, 0),
+		droppedEntries:     make([]pb.Entry, 0),
+		log:                newEntryLog(logdb, rl),
+		remotes:            make(map[uint64]*remote),
+		nonVotings:         make(map[uint64]*remote),
+		witnesses:          make(map[uint64]*remote),
+		electionTimeout:    c.ElectionRTT,
+		heartbeatTimeout:   c.HeartbeatRTT,
+		checkQuorum:        c.CheckQuorum,
+		preVote:            c.PreVote,
+		readIndex:          newReadIndex(),
+		seenReadIndexResps: make(map[pb.SystemCtx]struct{}),
+		rl:                 rl,
 	}
 	plog.Infof("%s raft log rate limit enabled: %t, %d",
 		dn(r.shardID, r.replicaID), r.rl.Enabled(), c.MaxInMemLogSize)
@@ -1050,9 +1057,18 @@ func (r *raft) becomeLeader() {
 }
 
 func (r *raft) reset(term uint64, resetElectionTimeout bool) {
+	// any pending ReadIndex request was bound to the previous leadership
+	// epoch. the node is transitioning to a different role or term, so those
+	// waiters can no longer be confirmed here and have to fail explicitly
+	// instead of waiting for a timeout or, worse, being confirmed with a
+	// state that may already be stale.
+	r.failPendingReadIndexes()
 	if r.term != term {
 		r.term = term
 		r.vote = NoLeader
+		// responses produced by the previous leadership epoch must not be
+		// accepted after the term moved on.
+		r.seenReadIndexResps = make(map[pb.SystemCtx]struct{})
 	}
 	if r.rl.Enabled() {
 		r.rl.Reset()
@@ -1856,7 +1872,7 @@ func (r *raft) handleLeaderReadIndex(m pb.Message) error {
 			r.reportDroppedReadIndex(m)
 			return nil
 		}
-		r.readIndex.addRequest(r.log.committed, ctx, m.From)
+		r.readIndex.addRequest(r.log.committed, r.term, ctx, m.From)
 		r.broadcastHeartbeatMessageWithHint(ctx)
 	} else {
 		r.addReadyToRead(r.log.committed, ctx)
@@ -1957,7 +1973,7 @@ func (r *raft) handleReadIndexLeaderConfirmation(m pb.Message) {
 		Low:  m.Hint,
 		High: m.HintHigh,
 	}
-	ris := r.readIndex.confirm(ctx, m.From, r.quorum())
+	ris := r.readIndex.confirm(ctx, m.From, r.term, r.quorum())
 	for _, s := range ris {
 		if s.from == NoNode || s.from == r.replicaID {
 			r.addReadyToRead(s.index, s.ctx)
@@ -1966,8 +1982,8 @@ func (r *raft) handleReadIndexLeaderConfirmation(m pb.Message) {
 				To:       s.from,
 				Type:     pb.ReadIndexResp,
 				LogIndex: s.index,
-				Hint:     m.Hint,
-				HintHigh: m.HintHigh,
+				Hint:     s.ctx.Low,
+				HintHigh: s.ctx.High,
 			})
 		}
 	}
@@ -2158,7 +2174,29 @@ func (r *raft) handleFollowerReadIndexResp(m pb.Message) error {
 		High: m.HintHigh,
 	}
 	r.leaderIsAvailable()
+	// a response carrying an older term can only come from a leader that has
+	// since been deposed, it can not prove leadership for the current term.
+	// a zero term means the response was generated locally and the field was
+	// not populated, leave it to the normal leader identity handling.
+	if m.Term != 0 && m.Term < r.term {
+		plog.Warningf("%s dropped stale ReadIndexResp, term %d, current %d",
+			r.describe(), m.Term, r.term)
+		return nil
+	}
+	// setLeaderID also accepts a response that announces a new leader for the
+	// current term, so don't pre-filter on the sender identity.
 	r.setLeaderID(m.From)
+	// duplicate ReadIndexResp must not make the same local read ready twice.
+	if _, ok := r.seenReadIndexResps[ctx]; ok {
+		plog.Warningf("%s ignored duplicated ReadIndexResp %v",
+			r.describe(), ctx)
+		return nil
+	}
+	r.seenReadIndexResps[ctx] = struct{}{}
+	if len(r.seenReadIndexResps) > maxSeenReadIndexResps {
+		r.seenReadIndexResps = make(map[pb.SystemCtx]struct{})
+		r.seenReadIndexResps[ctx] = struct{}{}
+	}
 	r.addReadyToRead(m.LogIndex, ctx)
 	return nil
 }
@@ -2303,6 +2341,24 @@ func (r *raft) reportDroppedReadIndex(m pb.Message) {
 			ReplicaID: r.replicaID,
 		}
 		r.events.ReadIndexDropped(info)
+	}
+}
+
+// failPendingReadIndexes fails every ReadIndex request still waiting for
+// quorum confirmation. it is called on term/role transitions: a confirmation
+// obtained after the leadership epoch ended can not satisfy linearizability,
+// so the waiters have to be reported as dropped and let their owners retry
+// against the new leader instead of silently timing out.
+func (r *raft) failPendingReadIndexes() {
+	for _, s := range r.readIndex.failAll() {
+		r.droppedReadIndexes = append(r.droppedReadIndexes, s.ctx)
+		if r.events != nil {
+			info := server.ReadIndexInfo{
+				ShardID:   r.shardID,
+				ReplicaID: r.replicaID,
+			}
+			r.events.ReadIndexDropped(info)
+		}
 	}
 }
 

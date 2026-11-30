@@ -1018,7 +1018,7 @@ func TestPendingReadIndexCanComplete(t *testing.T) {
 	require.NoError(t, err)
 
 	s := pp.nextCtx()
-	pp.add(s, []*RequestState{rs})
+	pp.add(5, s, []*RequestState{rs})
 	readState := pb.ReadyToRead{Index: 500, SystemCtx: s}
 	pp.addReady([]pb.ReadyToRead{readState})
 	pp.applied(499)
@@ -1040,13 +1040,42 @@ func TestPendingReadIndexCanComplete(t *testing.T) {
 	assert.Empty(t, pp.batches)
 }
 
+func TestPendingReadIndexAddReadyIsIdempotent(t *testing.T) {
+	pp, _ := getPendingReadIndex()
+	rs, err := pp.read(100)
+	require.NoError(t, err)
+	s := pp.nextCtx()
+	pp.add(5, s, []*RequestState{rs})
+	// a duplicated ReadyToRead must not move the committed boundary twice;
+	// the smallest reported index wins so the read can only get safer.
+	pp.addReady([]pb.ReadyToRead{{Index: 500, SystemCtx: s}})
+	pp.addReady([]pb.ReadyToRead{{Index: 600, SystemCtx: s}})
+	pp.mu.Lock()
+	assert.Equal(t, uint64(500), pp.batches[s].index)
+	pp.mu.Unlock()
+	// the read completes only after the smaller boundary is applied.
+	pp.applied(499)
+	select {
+	case <-rs.ResultC():
+		assert.Fail(t, "read completed before boundary applied")
+	default:
+	}
+	pp.applied(500)
+	select {
+	case v := <-rs.ResultC():
+		assert.True(t, v.Completed())
+	default:
+		assert.Fail(t, "expect to complete")
+	}
+}
+
 func TestPendingReadIndexCanBeDropped(t *testing.T) {
 	pp, _ := getPendingReadIndex()
 	rs, err := pp.read(100)
 	require.NoError(t, err)
 
 	s := pp.nextCtx()
-	pp.add(s, []*RequestState{rs})
+	pp.add(5, s, []*RequestState{rs})
 	pp.dropped(s)
 	select {
 	case v := <-rs.ResultC():
@@ -1057,13 +1086,89 @@ func TestPendingReadIndexCanBeDropped(t *testing.T) {
 	assert.Empty(t, pp.batches)
 }
 
+func TestPendingReadIndexFailsOnLeadershipChange(t *testing.T) {
+	pp, _ := getPendingReadIndex()
+	rs, err := pp.read(100)
+	require.NoError(t, err)
+	// a newer term read must not be affected by the leadership change.
+	rsNew, err := pp.read(100)
+	require.NoError(t, err)
+
+	oldCtx := pp.nextCtx()
+	pp.add(5, oldCtx, []*RequestState{rs})
+	newCtx := pp.nextCtx()
+	pp.add(6, newCtx, []*RequestState{rsNew})
+
+	pp.leaderChanged(6)
+	select {
+	case v := <-rs.ResultC():
+		assert.True(t, v.LeaderChanged())
+	default:
+		assert.Fail(t, "old term read should fail on leadership change")
+	}
+	// the new-term read is still waiting, it was not failed.
+	select {
+	case <-rsNew.ResultC():
+		assert.Fail(t, "new term read should not be failed")
+	default:
+	}
+	pp.mu.Lock()
+	_, oldPresent := pp.batches[oldCtx]
+	_, newPresent := pp.batches[newCtx]
+	pp.mu.Unlock()
+	assert.False(t, oldPresent, "old term batch not removed")
+	assert.True(t, newPresent, "new term batch wrongly removed")
+}
+
+func TestPendingReadIndexLeaderChangedDistinguishesFromTimeout(t *testing.T) {
+	pp, _ := getPendingReadIndex()
+	rs, err := pp.read(100)
+	require.NoError(t, err)
+	s := pp.nextCtx()
+	pp.add(5, s, []*RequestState{rs})
+	// a plain timeout, without any leadership change, keeps the Timeout code.
+	pp.tick(200)
+	pp.gc(200)
+	select {
+	case v := <-rs.ResultC():
+		assert.True(t, v.Timeout())
+		assert.False(t, v.LeaderChanged())
+	default:
+		assert.Fail(t, "timed out read should complete")
+	}
+}
+
+func TestPendingReadIndexGCReleasesCanceledBatchImmediately(t *testing.T) {
+	pp, _ := getPendingReadIndex()
+	rs, err := pp.read(2)
+	require.NoError(t, err)
+	s := pp.nextCtx()
+	// the ctx high water mark is far in the future, so the old gc logic that
+	// only reclaimed batches past sys.High would keep this batch around.
+	pp.add(5, s, []*RequestState{rs})
+	pp.tick(10)
+	pp.gc(10)
+	select {
+	case v := <-rs.ResultC():
+		assert.True(t, v.Timeout())
+	default:
+		assert.Fail(t, "read should have timed out")
+	}
+	// the fully-canceled batch must leave the map immediately instead of
+	// lingering until the ctx deadline.
+	pp.mu.Lock()
+	_, present := pp.batches[s]
+	pp.mu.Unlock()
+	assert.False(t, present, "canceled batch not released by gc")
+}
+
 func testPendingReadIndexCanExpire(t *testing.T, addReady bool) {
 	pp, _ := getPendingReadIndex()
 	rs, err := pp.read(100)
 	require.NoError(t, err)
 
 	s := pp.nextCtx()
-	pp.add(s, []*RequestState{rs})
+	pp.add(5, s, []*RequestState{rs})
 	if addReady {
 		readState := pb.ReadyToRead{Index: 500, SystemCtx: s}
 		pp.addReady([]pb.ReadyToRead{readState})
@@ -1098,7 +1203,7 @@ func TestNonEmptyReadBatchIsNeverExpired(t *testing.T) {
 	require.NoError(t, err)
 
 	s := pp.nextCtx()
-	pp.add(s, []*RequestState{rs})
+	pp.add(5, s, []*RequestState{rs})
 	require.Len(t, pp.batches, 1)
 
 	tickToWait := defaultGCTick * 10

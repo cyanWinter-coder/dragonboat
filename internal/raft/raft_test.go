@@ -2608,6 +2608,56 @@ func TestHandleFollowerReadIndexResp(t *testing.T) {
 	}
 }
 
+func TestDuplicatedFollowerReadIndexRespDoesNotAdvanceTwice(t *testing.T) {
+	r := newTestRaft(1, []uint64{1, 2}, 5, 1, NewTestLogDB())
+	r.becomeFollower(0, 2)
+	msg := pb.Message{
+		Type:     pb.ReadIndexResp,
+		Hint:     101,
+		HintHigh: 1002,
+		LogIndex: 100,
+	}
+	ne(r.handleFollowerReadIndexResp(msg), t)
+	// the same response delivered again must be ignored, no second ready record.
+	ne(r.handleFollowerReadIndexResp(msg), t)
+	if len(r.readyToRead) != 1 {
+		t.Fatalf("duplicated ReadIndexResp advanced the read state twice, got %d",
+			len(r.readyToRead))
+	}
+}
+
+func TestStaleTermFollowerReadIndexRespIsRejected(t *testing.T) {
+	r := newTestRaft(1, []uint64{1, 2}, 5, 1, NewTestLogDB())
+	r.becomeFollower(5, 2)
+	// a response produced by a leader of an older term can not prove
+	// leadership for the current term.
+	msg := pb.Message{
+		Type:     pb.ReadIndexResp,
+		From:     2,
+		Term:     4,
+		Hint:     101,
+		HintHigh: 1002,
+		LogIndex: 100,
+	}
+	ne(r.handleFollowerReadIndexResp(msg), t)
+	if len(r.readyToRead) != 0 {
+		t.Fatalf("stale term ReadIndexResp was accepted")
+	}
+	// a response in the current term is still accepted normally.
+	current := pb.Message{
+		Type:     pb.ReadIndexResp,
+		From:     2,
+		Term:     5,
+		Hint:     202,
+		HintHigh: 2003,
+		LogIndex: 100,
+	}
+	ne(r.handleFollowerReadIndexResp(current), t)
+	if len(r.readyToRead) != 1 {
+		t.Fatalf("current term ReadIndexResp was rejected")
+	}
+}
+
 func TestHandleFollowerTimeoutNow(t *testing.T) {
 	r := newTestRaft(1, []uint64{1, 2}, 5, 1, NewTestLogDB())
 	r.becomeFollower(0, 2)
@@ -3059,6 +3109,75 @@ func TestWitnessReadIndex(t *testing.T) {
 
 	if len(r.readIndex.pending) != 0 || len(r.readIndex.queue) != 0 {
 		t.Errorf("readIndex updated unexpectedly")
+	}
+}
+
+func TestLeadershipChangeFailsPendingReadIndexes(t *testing.T) {
+	r := newTestRaft(1, []uint64{1, 2, 3}, 5, 1, NewTestLogDB())
+	r.becomeFollower(1, NoLeader)
+	r.becomeCandidate()
+	r.becomeLeader()
+	r.remotes[2].tryUpdate(r.log.lastIndex())
+	r.remotes[3].tryUpdate(r.log.lastIndex())
+	if ok := r.tryCommit(); !ok {
+		t.Fatalf("failed to commit leader noop entry")
+	}
+	// two reads are now waiting for quorum confirmation on the leader.
+	ctx1 := pb.SystemCtx{Low: 101, High: 1002}
+	ctx2 := pb.SystemCtx{Low: 202, High: 2003}
+	r.readIndex.addRequest(r.log.committed, r.term, ctx1, r.replicaID)
+	r.readIndex.addRequest(r.log.committed, r.term, ctx2, r.replicaID)
+	if len(r.readIndex.pending) != 2 {
+		t.Fatalf("expected 2 pending reads, got %d", len(r.readIndex.pending))
+	}
+	// a higher term message forces the leader to step down.
+	ne(r.Handle(pb.Message{
+		Type: pb.Heartbeat,
+		From: 2,
+		Term: r.term + 1,
+	}), t)
+	if r.isLeader() {
+		t.Fatalf("node did not step down")
+	}
+	// the waiters must be reported as dropped, not left to time out or
+	// confirmed with a stale state.
+	if len(r.droppedReadIndexes) != 2 {
+		t.Fatalf("expected 2 dropped read indexes, got %d",
+			len(r.droppedReadIndexes))
+	}
+	dropped := map[pb.SystemCtx]bool{
+		r.droppedReadIndexes[0]: true,
+		r.droppedReadIndexes[1]: true,
+	}
+	if !dropped[ctx1] || !dropped[ctx2] {
+		t.Errorf("unexpected dropped contexts %v", r.droppedReadIndexes)
+	}
+	if len(r.readIndex.pending) != 0 || len(r.readIndex.queue) != 0 {
+		t.Errorf("pending reads not cleared on leadership change")
+	}
+	// a late confirmation delivered after the step down is a no-op.
+	if ris := r.readIndex.confirm(ctx1, 2, r.term, r.quorum()); ris != nil {
+		t.Fatalf("late confirmation after leadership change was accepted")
+	}
+}
+
+func TestPendingReadIndexRemovedOnCancellation(t *testing.T) {
+	r := newTestRaft(1, []uint64{1, 2, 3}, 5, 1, NewTestLogDB())
+	r.becomeFollower(1, NoLeader)
+	r.becomeCandidate()
+	r.becomeLeader()
+	ctx1 := pb.SystemCtx{Low: 101, High: 1002}
+	ctx2 := pb.SystemCtx{Low: 202, High: 2003}
+	r.readIndex.addRequest(3, r.term, ctx1, r.replicaID)
+	r.readIndex.addRequest(4, r.term, ctx2, r.replicaID)
+	if !r.readIndex.removeRequest(ctx1) {
+		t.Fatalf("failed to cancel pending read")
+	}
+	if _, ok := r.readIndex.pending[ctx1]; ok {
+		t.Fatalf("canceled read still tracked")
+	}
+	if len(r.readIndex.queue) != 1 || r.readIndex.queue[0] != ctx2 {
+		t.Fatalf("canceled read did not leave the queue")
 	}
 }
 

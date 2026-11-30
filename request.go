@@ -85,6 +85,12 @@ var (
 	// is the most common cause of this Error, trying to use a shard not fully
 	// initialized is another major cause of ErrShardNotReady.
 	ErrShardNotReady = errors.New("request dropped as the shard is not ready")
+	// ErrLeaderChanged indicates that the leadership changed while the
+	// request was waiting to be confirmed. the request no longer has a valid
+	// leadership proof and has to be retried against the new leader. it is
+	// different from ErrTimeout, which means no leadership change was
+	// observed before the deadline expired.
+	ErrLeaderChanged = errors.New("leadership changed while request is pending")
 	// ErrInvalidTarget indicates that the specified node id invalid.
 	ErrInvalidTarget = errors.New("invalid target node ID")
 )
@@ -97,6 +103,7 @@ func IsTempError(err error) bool {
 		errors.Is(err, ErrShardClosed) ||
 		errors.Is(err, ErrShardNotInitialized) ||
 		errors.Is(err, ErrShardNotReady) ||
+		errors.Is(err, ErrLeaderChanged) ||
 		errors.Is(err, ErrTimeout) ||
 		errors.Is(err, ErrClosed) ||
 		errors.Is(err, ErrAborted)
@@ -181,6 +188,15 @@ func (rr *RequestResult) Dropped() bool {
 	return rr.code == requestDropped
 }
 
+// LeaderChanged returns a boolean flag indicating whether the request failed
+// because the raft leadership changed while it was waiting for confirmation.
+// it is distinct from Timeout(), no leadership change was observed before a
+// timed out request reached its deadline. such requests can be retried against
+// the new leader.
+func (rr *RequestResult) LeaderChanged() bool {
+	return rr.code == requestLeaderChanged
+}
+
 // SnapshotIndex returns the index of the generated snapshot when the
 // RequestResult is from a snapshot related request. Invoking this method on
 // RequestResult instances not related to snapshots will cause panic.
@@ -216,6 +232,7 @@ const (
 	requestAborted
 	requestCommitted
 	requestOutOfRange
+	requestLeaderChanged
 )
 
 var requestResultCodeName = [...]string{
@@ -227,6 +244,7 @@ var requestResultCodeName = [...]string{
 	"RequestAborted",
 	"RequestCommitted",
 	"RequestOutOfRange",
+	"RequestLeaderChanged",
 }
 
 func (c RequestResultCode) String() string {
@@ -436,6 +454,10 @@ func (r *RequestState) dropped() {
 	r.notify(RequestResult{code: requestDropped})
 }
 
+func (r *RequestState) leaderChanged() {
+	r.notify(RequestResult{code: requestLeaderChanged})
+}
+
 func (r *RequestState) notify(result RequestResult) {
 	select {
 	case r.CompletedC <- result:
@@ -529,6 +551,7 @@ type pendingProposal struct {
 
 type readBatch struct {
 	index    uint64
+	term     uint64
 	requests []*RequestState
 }
 
@@ -888,13 +911,18 @@ func (p *pendingReadIndex) addReady(reads []pb.ReadyToRead) {
 	defer p.mu.Unlock()
 	for _, v := range reads {
 		if rb, ok := p.batches[v.SystemCtx]; ok {
-			rb.index = v.Index
-			p.batches[v.SystemCtx] = rb
+			// a duplicated ReadyToRead must not move the batch index twice,
+			// take the smallest reported index so the wait can only get safer.
+			if rb.index == 0 || v.Index < rb.index {
+				rb.index = v.Index
+				p.batches[v.SystemCtx] = rb
+			}
 		}
 	}
 }
 
-func (p *pendingReadIndex) add(sys pb.SystemCtx, reqs []*RequestState) {
+func (p *pendingReadIndex) add(term uint64, sys pb.SystemCtx,
+	reqs []*RequestState) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.stopped {
@@ -906,6 +934,7 @@ func (p *pendingReadIndex) add(sys pb.SystemCtx, reqs []*RequestState) {
 		rs := make([]*RequestState, len(reqs))
 		copy(rs, reqs)
 		p.batches[sys] = readBatch{
+			term:     term,
 			requests: rs,
 		}
 	}
@@ -924,6 +953,29 @@ func (p *pendingReadIndex) dropped(system pb.SystemCtx) {
 			}
 		}
 		delete(p.batches, system)
+	}
+}
+
+// leaderChanged fails every pending read that was issued in an older term.
+// called whenever the raft layer reports a new leadership epoch, it makes the
+// waiters fail immediately with a leader-change result instead of blocking
+// until their deadlines expire.
+func (p *pendingReadIndex) leaderChanged(term uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.stopped {
+		return
+	}
+	for sys, rb := range p.batches {
+		if rb.term >= term {
+			continue
+		}
+		for _, req := range rb.requests {
+			if req != nil {
+				req.leaderChanged()
+			}
+		}
+		delete(p.batches, sys)
 	}
 }
 
@@ -962,6 +1014,7 @@ func (p *pendingReadIndex) gc(now uint64) {
 	if len(p.batches) == 0 {
 		return
 	}
+	emptyBatches := make([]pb.SystemCtx, 0)
 	for sys, rb := range p.batches {
 		for idx, req := range rb.requests {
 			if req != nil && req.deadline < now {
@@ -970,20 +1023,21 @@ func (p *pendingReadIndex) gc(now uint64) {
 				p.batches[sys] = rb
 			}
 		}
-	}
-	for sys, rb := range p.batches {
-		if sys.High < now {
-			empty := true
-			for _, req := range rb.requests {
-				if req != nil {
-					empty = false
-					break
-				}
-			}
-			if empty {
-				delete(p.batches, sys)
+		empty := true
+		for _, req := range rb.requests {
+			if req != nil {
+				empty = false
+				break
 			}
 		}
+		if empty {
+			// every request in this batch has been canceled or timed out,
+			// drop the batch immediately so it no longer occupies the queue.
+			emptyBatches = append(emptyBatches, sys)
+		}
+	}
+	for _, sys := range emptyBatches {
+		delete(p.batches, sys)
 	}
 }
 

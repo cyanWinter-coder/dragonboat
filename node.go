@@ -309,11 +309,26 @@ func (n *node) processLeaderUpdate(u pb.LeaderUpdate) {
 	if u.Term == 0 {
 		return
 	}
-	leaderInfo := &leaderInfo{
+	info := &leaderInfo{
 		leaderID: u.LeaderID,
 		term:     u.Term,
 	}
-	n.leaderInfo.Store(leaderInfo)
+	prev := n.leaderInfo.Load()
+	n.leaderInfo.Store(info)
+	if prev == nil {
+		return
+	}
+	prevInfo := prev.(*leaderInfo)
+	// only fail the waiters when a different node took over the leadership
+	// in a newer term. when this node itself wins the election, its pending
+	// reads remain serviceable: the raft layer binds each read to its
+	// proposal term and rejects any confirmation delivered in the wrong term,
+	// so a stale confirmation can never satisfy them.
+	termAdvanced := u.Term > prevInfo.term
+	leaderMoved := u.LeaderID != raft.NoLeader && u.LeaderID != n.replicaID
+	if termAdvanced && leaderMoved {
+		n.pendingReadIndexes.leaderChanged(u.Term)
+	}
 }
 
 func (n *node) processLogQuery(r pb.LogQueryResult) {
@@ -1297,7 +1312,13 @@ func (n *node) handleReadIndex() (bool, error) {
 	if reqs := n.incomingReadIndexes.get(); len(reqs) > 0 {
 		n.qs.record(pb.ReadIndex)
 		ctx := n.pendingReadIndexes.nextCtx()
-		n.pendingReadIndexes.add(ctx, reqs)
+		_, term, hasLeader := n.getLeaderID()
+		if !hasLeader {
+			// no leader known yet, the raft layer will drop the request and
+			// report it back through DroppedReadIndexes.
+			term = 0
+		}
+		n.pendingReadIndexes.add(term, ctx, reqs)
 		if err := n.p.ReadIndex(ctx); err != nil {
 			return false, err
 		}

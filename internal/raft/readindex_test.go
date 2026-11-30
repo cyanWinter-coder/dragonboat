@@ -29,11 +29,11 @@ func getTestSystemCtx(v uint64) raftpb.SystemCtx {
 
 func TestSameCtxCanNotBeAddedTwice(t *testing.T) {
 	r := newReadIndex()
-	r.addRequest(1, getTestSystemCtx(10001), 1)
+	r.addRequest(1, 5, getTestSystemCtx(10001), 1)
 	if len(r.pending) != 1 {
 		t.Errorf("unexpected pending count %d", len(r.pending))
 	}
-	r.addRequest(2, getTestSystemCtx(10001), 2)
+	r.addRequest(2, 5, getTestSystemCtx(10001), 2)
 	if len(r.pending) != 1 {
 		t.Errorf("added twice")
 	}
@@ -47,15 +47,15 @@ func TestInconsistentPendingQueue(t *testing.T) {
 		t.Errorf("panic not triggered")
 	}()
 	r := newReadIndex()
-	r.addRequest(1, getTestSystemCtx(10001), 1)
+	r.addRequest(1, 5, getTestSystemCtx(10001), 1)
 	r.queue = append(r.queue, getTestSystemCtx(10003))
-	r.addRequest(2, getTestSystemCtx(10002), 2)
+	r.addRequest(2, 5, getTestSystemCtx(10002), 2)
 }
 
 func TestReadIndexRequestCanBeAdded(t *testing.T) {
 	r := newReadIndex()
-	r.addRequest(1, getTestSystemCtx(10001), 1)
-	r.addRequest(2, getTestSystemCtx(10002), 2)
+	r.addRequest(1, 5, getTestSystemCtx(10001), 1)
+	r.addRequest(2, 5, getTestSystemCtx(10002), 2)
 	if !r.hasPendingRequest() {
 		t.Errorf("hasPendingRequest %t, want true", r.hasPendingRequest())
 	}
@@ -71,6 +71,9 @@ func TestReadIndexRequestCanBeAdded(t *testing.T) {
 	}
 	if p.from != 2 {
 		t.Errorf("from %d, want 2", p.from)
+	}
+	if p.term != 5 {
+		t.Errorf("term %d, want 5", p.term)
 	}
 	if p.ctx != getTestSystemCtx(10002) {
 		t.Errorf("ctx %v, want 10002", p.ctx)
@@ -96,9 +99,9 @@ func TestReadIndexChecksInputIndex(t *testing.T) {
 	ctx := getTestSystemCtx(10001)
 	ctx2 := getTestSystemCtx(10002)
 	ctx3 := getTestSystemCtx(10003)
-	r.addRequest(3, ctx, 1)
-	r.addRequest(5, ctx2, 3)
-	r.addRequest(4, ctx3, 2)
+	r.addRequest(3, 5, ctx, 1)
+	r.addRequest(5, 5, ctx2, 3)
+	r.addRequest(4, 5, ctx3, 2)
 }
 
 func TestAddConfirmationChecksInconsistentPendingQueue(t *testing.T) {
@@ -112,14 +115,14 @@ func TestAddConfirmationChecksInconsistentPendingQueue(t *testing.T) {
 	ctx := getTestSystemCtx(10001)
 	ctx2 := getTestSystemCtx(10002)
 	ctx3 := getTestSystemCtx(10003)
-	r.addRequest(3, ctx2, 1)
-	r.addRequest(4, ctx, 3)
-	r.addRequest(5, ctx3, 2)
+	r.addRequest(3, 5, ctx2, 1)
+	r.addRequest(4, 5, ctx, 3)
+	r.addRequest(5, 5, ctx3, 2)
 	q := r.queue
 	r.queue = append([]raftpb.SystemCtx{}, getTestSystemCtx(10004))
 	r.queue = append(r.queue, q...)
-	r.confirm(ctx, 1, 3)
-	r.confirm(ctx, 3, 3)
+	r.confirm(ctx, 1, 5, 3)
+	r.confirm(ctx, 3, 5, 3)
 }
 
 func TestReadIndexLeaderCanBeConfirmed(t *testing.T) {
@@ -127,14 +130,14 @@ func TestReadIndexLeaderCanBeConfirmed(t *testing.T) {
 	ctx := getTestSystemCtx(10001)
 	ctx2 := getTestSystemCtx(10002)
 	ctx3 := getTestSystemCtx(10003)
-	r.addRequest(3, ctx2, 1)
-	r.addRequest(4, ctx, 3)
-	r.addRequest(5, ctx3, 2)
-	ris := r.confirm(ctx, 1, 3)
+	r.addRequest(3, 5, ctx2, 1)
+	r.addRequest(4, 5, ctx, 3)
+	r.addRequest(5, 5, ctx3, 2)
+	ris := r.confirm(ctx, 1, 5, 3)
 	if ris != nil {
 		t.Errorf("ris confirmed too early")
 	}
-	ris = r.confirm(ctx, 3, 3)
+	ris = r.confirm(ctx, 3, 5, 3)
 	if len(ris) != 2 {
 		t.Fatalf("failed to confirm leader in ReadIndex")
 	}
@@ -161,13 +164,125 @@ func TestReadIndexLeaderCanBeConfirmed(t *testing.T) {
 	}
 }
 
+func TestReadIndexRejectsConfirmationFromDifferentTerm(t *testing.T) {
+	r := newReadIndex()
+	ctx := getTestSystemCtx(10001)
+	r.addRequest(3, 5, ctx, 1)
+	// heartbeat responses delivered after the node moved to a new term must
+	// never confirm the request nor record any confirmation.
+	if ris := r.confirm(ctx, 2, 6, 3); ris != nil {
+		t.Fatalf("stale term confirmation unexpectedly succeeded")
+	}
+	if len(r.pending[ctx].confirmed) != 0 {
+		t.Fatalf("stale term confirmation was recorded")
+	}
+	if ris := r.confirm(ctx, 3, 6, 3); ris != nil {
+		t.Fatalf("stale term confirmation unexpectedly succeeded")
+	}
+	if len(r.pending) != 1 || len(r.queue) != 1 {
+		t.Errorf("request should stay pending, pending %d queue %d",
+			len(r.pending), len(r.queue))
+	}
+	// confirmations in the original term still work normally.
+	if ris := r.confirm(ctx, 2, 5, 3); ris != nil {
+		t.Fatalf("same term confirmation completed too early")
+	}
+	ris := r.confirm(ctx, 3, 5, 3)
+	if len(ris) != 1 {
+		t.Fatalf("same term confirmation failed")
+	}
+}
+
+func TestDuplicatedConfirmationDoesNotAdvanceTwice(t *testing.T) {
+	r := newReadIndex()
+	ctx := getTestSystemCtx(10001)
+	r.addRequest(3, 5, ctx, 1)
+	// quorum is 3 on a 5 node shard, one remote confirmation is not enough.
+	if ris := r.confirm(ctx, 2, 5, 3); ris != nil {
+		t.Fatalf("confirmed too early")
+	}
+	// the same remote re-sending its heartbeat response must be ignored.
+	if ris := r.confirm(ctx, 2, 5, 3); ris != nil {
+		t.Fatalf("duplicated confirmation counted twice")
+	}
+	if len(r.pending[ctx].confirmed) != 1 {
+		t.Fatalf("duplicated confirmation recorded")
+	}
+	// a second distinct remote still reaches quorum exactly once.
+	ris := r.confirm(ctx, 3, 5, 3)
+	if len(ris) != 1 {
+		t.Fatalf("failed to reach quorum, got %d statuses", len(ris))
+	}
+	// once confirmed the request is gone, further responses are no-ops.
+	if ris := r.confirm(ctx, 4, 5, 3); ris != nil {
+		t.Fatalf("confirmation after completion not idempotent")
+	}
+}
+
+func TestReadIndexCanRemoveRequest(t *testing.T) {
+	r := newReadIndex()
+	ctx1 := getTestSystemCtx(10001)
+	ctx2 := getTestSystemCtx(10002)
+	ctx3 := getTestSystemCtx(10003)
+	r.addRequest(3, 5, ctx1, 1)
+	r.addRequest(4, 5, ctx2, 2)
+	r.addRequest(5, 5, ctx3, 3)
+	if !r.removeRequest(ctx2) {
+		t.Fatalf("failed to remove pending request")
+	}
+	if _, ok := r.pending[ctx2]; ok {
+		t.Fatalf("removed request still in pending map")
+	}
+	if len(r.queue) != 2 || r.queue[0] != ctx1 || r.queue[1] != ctx3 {
+		t.Fatalf("queue not updated correctly: %v", r.queue)
+	}
+	// removing an unknown or already removed request is a no-op.
+	if r.removeRequest(ctx2) {
+		t.Fatalf("removing unknown request reported success")
+	}
+	// remaining requests can still be confirmed in queue order.
+	if ris := r.confirm(ctx3, 2, 5, 3); ris != nil {
+		t.Fatalf("confirmed too early")
+	}
+	ris := r.confirm(ctx3, 4, 5, 3)
+	if len(ris) != 2 {
+		t.Fatalf("expected both remaining requests confirmed, got %d", len(ris))
+	}
+}
+
+func TestReadIndexFailAllReturnsAndClearsPendingRequests(t *testing.T) {
+	r := newReadIndex()
+	ctx1 := getTestSystemCtx(10001)
+	ctx2 := getTestSystemCtx(10002)
+	r.addRequest(3, 5, ctx1, 1)
+	r.addRequest(4, 5, ctx2, 2)
+	failed := r.failAll()
+	if len(failed) != 2 {
+		t.Fatalf("expected 2 failed requests, got %d", len(failed))
+	}
+	if failed[0].ctx != ctx1 || failed[1].ctx != ctx2 {
+		t.Fatalf("failed requests returned out of order")
+	}
+	if len(r.pending) != 0 || len(r.queue) != 0 {
+		t.Fatalf("readIndex not cleared")
+	}
+	// failAll on an empty readIndex is harmless.
+	if failed := r.failAll(); len(failed) != 0 {
+		t.Fatalf("empty failAll returned %d statuses", len(failed))
+	}
+	// after failing everything, late confirmations must be no-ops.
+	if ris := r.confirm(ctx1, 2, 5, 3); ris != nil {
+		t.Fatalf("confirmation after failAll not ignored")
+	}
+}
+
 func TestReadIndexIsResetAfterRaftStateChange(t *testing.T) {
 	r := newTestRaft(1, []uint64{1, 2, 3}, 10, 1, NewTestLogDB())
-	r.readIndex.addRequest(3, getTestSystemCtx(10001), 1)
+	r.readIndex.addRequest(3, 5, getTestSystemCtx(10001), 1)
 	if len(r.readIndex.queue) != 1 || len(r.readIndex.pending) != 1 {
 		t.Errorf("add request failed")
 	}
-	r.reset(2, true)
+	r.reset(6, true)
 	if len(r.readIndex.queue) != 0 || len(r.readIndex.pending) != 0 {
 		t.Errorf("readIndex not reset after raft reset")
 	}

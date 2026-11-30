@@ -23,6 +23,11 @@ type readStatus struct {
 	ctx       raftpb.SystemCtx
 	index     uint64
 	from      uint64
+	// term is the raft term in which the ReadIndex request was accepted by
+	// the leader. a confirmation is only valid when it is delivered in the
+	// same term. any leadership change invalidates the request as the leader
+	// can no longer prove it still holds the leadership.
+	term uint64
 }
 
 // readIndex is the struct that implements the ReadIndex protocol described in
@@ -40,7 +45,7 @@ func newReadIndex() *readIndex {
 	}
 }
 
-func (r *readIndex) addRequest(index uint64,
+func (r *readIndex) addRequest(index uint64, term uint64,
 	ctx raftpb.SystemCtx, from uint64) {
 	if _, ok := r.pending[ctx]; ok {
 		return
@@ -62,6 +67,7 @@ func (r *readIndex) addRequest(index uint64,
 		index:     index,
 		from:      from,
 		ctx:       ctx,
+		term:      term,
 		confirmed: make(map[uint64]struct{}),
 	}
 }
@@ -74,10 +80,58 @@ func (r *readIndex) peepCtx() raftpb.SystemCtx {
 	return r.queue[len(r.queue)-1]
 }
 
+// removeRequest drops a canceled or expired request from the queue so it no
+// longer blocks later requests from being confirmed.
+func (r *readIndex) removeRequest(ctx raftpb.SystemCtx) bool {
+	if _, ok := r.pending[ctx]; !ok {
+		return false
+	}
+	delete(r.pending, ctx)
+	for i, pctx := range r.queue {
+		if pctx == ctx {
+			r.queue = append(r.queue[:i], r.queue[i+1:]...)
+			return true
+		}
+	}
+	panic("inconsistent pending and queue")
+}
+
+// failAll returns and removes every pending request. it is invoked when the
+// leadership changes, waiters must not be confirmed by a leader that has
+// lost its leadership.
+func (r *readIndex) failAll() []*readStatus {
+	cs := make([]*readStatus, 0, len(r.queue))
+	for _, ctx := range r.queue {
+		s, ok := r.pending[ctx]
+		if !ok {
+			panic("inconsistent pending and queue content")
+		}
+		cs = append(cs, s)
+	}
+	r.queue = r.queue[:0]
+	r.pending = make(map[raftpb.SystemCtx]*readStatus)
+	return cs
+}
+
+// confirm records a leadership confirmation for the request identified by ctx.
+// confirmations delivered in a different term than the one the request was
+// proposed in are rejected, and repeated confirmations from the same remote
+// can never advance the same request twice. the returned slice only contains
+// requests that reach quorum for the first time, already confirmed requests
+// are reported as nil to make duplicate responses idempotent.
 func (r *readIndex) confirm(ctx raftpb.SystemCtx,
-	from uint64, quorum int) []*readStatus {
+	from uint64, term uint64, quorum int) []*readStatus {
 	p, ok := r.pending[ctx]
 	if !ok {
+		return nil
+	}
+	if p.term != term {
+		// stale confirmation delivered after a leadership change, the
+		// request has either failed or is tracked by the new term.
+		return nil
+	}
+	if _, ok := p.confirmed[from]; ok {
+		// duplicate heartbeat response, don't count it twice
 		return nil
 	}
 	p.confirmed[from] = struct{}{}
