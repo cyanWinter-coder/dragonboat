@@ -64,8 +64,22 @@ func open(name string, dirname string, opts *Options) (*db, error) {
 		if err := d.mu.versions.load(dirname, opts, &d.mu.Mutex); err != nil {
 			return nil, err
 		}
-		if err := d.mu.versions.currentVersion().checkConsistency(dirname, opts.FS); err != nil {
+		missing, err := d.mu.versions.currentVersion().checkConsistency(dirname, opts.FS)
+		if err != nil {
 			return nil, err
+		}
+		if len(missing) > 0 {
+			// The MANIFEST still lists log files that no longer exist on disk.
+			// This is the tail of an interrupted compaction whose stage three
+			// physical removal was cut short by a crash. Reconcile the
+			// committed version by recording the missing files as deleted in a
+			// new MANIFEST edit and dropping any index file that would
+			// otherwise address a missing log.
+			plog.Warningf("%s reconciling %d log files missing on disk: %v",
+				d.id(), len(missing), missing)
+			if err := d.reconcileMissingFilesLocked(missing); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -120,11 +134,41 @@ func open(name string, dirname string, opts *Options) (*db, error) {
 		return indexFiles[i].num < indexFiles[j].num
 	})
 	for _, indexFile := range indexFiles {
+		// Startup recovery only accepts index ranges whose index file and
+		// matching log file both exist and whose index and WAL record CRC
+		// checks pass. Anything else is rejected instead of being trusted.
 		if _, ok := logFiles[indexFile.num]; !ok {
-			plog.Panicf("log file %d missing", indexFile.num)
+			// The log is gone while the index survived. This can only be the
+			// tail of an interrupted compaction; remove the orphan index so no
+			// entry can ever point at a missing file.
+			plog.Warningf("%s index file %s has no matching log file, removing it",
+				d.id(), indexFile.name)
+			indexFilename := makeFilename(opts.FS, dirname, fileTypeIndex, indexFile.num)
+			if err := opts.FS.RemoveAll(indexFilename); err != nil &&
+				!oserror.IsNotExist(err) {
+				return nil, err
+			}
+			continue
+		}
+		if err := d.mu.nodeStates.validateIndexFile(dirname, indexFile.num, opts.FS); err != nil {
+			// The index is corrupt or no longer matches the log, but the log
+			// itself survived. Rebuild the index from the log data and drop
+			// the rejected file. The log's own CRC checks decide how much of
+			// it is trusted.
+			plog.Warningf("%s index file %s failed validation, rebuilding from log: %v",
+				d.id(), indexFile.name, err)
+			indexFilename := makeFilename(opts.FS, dirname, fileTypeIndex, indexFile.num)
+			if err := opts.FS.RemoveAll(indexFilename); err != nil &&
+				!oserror.IsNotExist(err) {
+				return nil, err
+			}
+			if err := d.rebuildLogAndIndex(indexFile.num); err != nil {
+				return nil, err
+			}
+			delete(logFiles, indexFile.num)
+			continue
 		}
 		if err := d.mu.nodeStates.load(dirname, indexFile.num, opts.FS); err != nil {
-			// TODO: we can actually regenerate the index when it is corrupted
 			return nil, err
 		}
 		delete(logFiles, indexFile.num)
@@ -161,11 +205,55 @@ func open(name string, dirname string, opts *Options) (*db, error) {
 	})
 	d.scanObsoleteFiles(ls)
 	d.notifyDeleteObsoleteWorker()
+	// Deterministically reclaim orphans left by an interrupted compaction
+	// before the db is returned, rather than relying on the timing of the
+	// background worker. The obsolete lists are detached while holding d.mu,
+	// then the lock is released for the filesystem I/O. No other goroutine can
+	// reach the db yet because open() has not returned, so dropping the lock
+	// here is safe. The idempotent, missing-file tolerant removal also makes
+	// any overlap with the background worker harmless.
+	obsoleteManifests := d.mu.versions.obsoleteManifests
+	d.mu.versions.obsoleteManifests = nil
+	obsoleteTables := d.mu.versions.obsoleteTables
+	d.mu.versions.obsoleteTables = nil
+	d.mu.Unlock()
+	if err := d.removeObsoleteFiles(obsoleteManifests, obsoleteTables); err != nil {
+		d.mu.Lock()
+		// Stop the background worker started above so a failed open does not
+		// leak its goroutine.
+		d.deleteobsoleteWorker.Stop()
+		return nil, err
+	}
+	d.mu.Lock()
 	return d, nil
 }
 
 func (d *db) id() string {
 	return d.name
+}
+
+// reconcileMissingFilesLocked records log files that the MANIFEST still lists
+// but that are absent from disk as deleted in a new MANIFEST version edit, and
+// removes their now-orphaned index files. It runs during startup recovery
+// while d.mu is held and before any node index is loaded, so no in-memory
+// index entry can end up addressing one of the missing files.
+func (d *db) reconcileMissingFilesLocked(missing []fileNum) error {
+	ve := versionEdit{
+		deletedFiles: make(map[deletedFileEntry]*fileMetadata),
+	}
+	for _, fn := range missing {
+		ve.deletedFiles[deletedFileEntry{fn}] = &fileMetadata{fileNum: fn}
+		indexFilename := makeFilename(d.opts.FS, d.dirname, fileTypeIndex, fn)
+		if err := d.opts.FS.RemoveAll(indexFilename); err != nil &&
+			!oserror.IsNotExist(err) {
+			return err
+		}
+	}
+	d.mu.versions.logLock()
+	if err := d.mu.versions.logAndApply(&ve, d.dataDir); err != nil {
+		return err
+	}
+	return nil
 }
 
 func (d *db) createNewLog() error {

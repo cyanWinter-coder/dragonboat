@@ -296,10 +296,10 @@ func (i *index) entryCompaction() fileNum {
 	return maxObsoleteFileNum
 }
 
-// removeObsolete removes obsolete indexEntry records from the index
-func (i *index) removeObsolete(maxObsoleteFileNum fileNum) []fileNum {
+// obsoleteFileNums returns the distinct file numbers of index entries whose
+// fileNum is not greater than maxObsoleteFileNum without modifying the index.
+func (i *index) obsoleteFileNums(maxObsoleteFileNum fileNum) []fileNum {
 	var obsolete []fileNum
-	index := 0
 	fn := fileNum(0)
 	for j := range i.entries {
 		if i.entries[j].fileNum <= maxObsoleteFileNum {
@@ -307,14 +307,25 @@ func (i *index) removeObsolete(maxObsoleteFileNum fileNum) []fileNum {
 				obsolete = append(obsolete, i.entries[j].fileNum)
 				fn = i.entries[j].fileNum
 			}
-			index = j
 		}
 	}
+	return obsolete
+}
+
+// removeObsolete removes obsolete indexEntry records from the index and
+// returns the file numbers of the removed records.
+func (i *index) removeObsolete(maxObsoleteFileNum fileNum) []fileNum {
+	obsolete := i.obsoleteFileNums(maxObsoleteFileNum)
 	if len(obsolete) > 0 {
+		index := 0
+		for j := range i.entries {
+			if i.entries[j].fileNum <= maxObsoleteFileNum {
+				index = j
+			}
+		}
 		i.entries = append(make([]indexEntry, 0), i.entries[index+1:]...)
-		return obsolete
 	}
-	return nil
+	return obsolete
 }
 
 // nodeIndex is the index for all records that belong to a single raft node
@@ -388,7 +399,17 @@ func (n *nodeIndex) snapshotCompaction() fileNum {
 	return n.snapshot.fileNum - 1
 }
 
-func (n *nodeIndex) compaction() []fileNum {
+// planCompaction computes the obsolete file numbers implied by the current
+// index state without mutating the index. It returns the distinct obsolete
+// file numbers together with the maximum file number among them. The returned
+// list is only safe to delete once the corresponding MANIFEST edit has been
+// durably committed; commitCompaction must then be called with the max file
+// number to prune the in-memory entries to the same range.
+//
+// A file is only ever returned as obsolete when it is fully below the entry
+// compaction watermark and also precedes the latest snapshot and state
+// records, so logs still required to serve a snapshot can never be deleted.
+func (n *nodeIndex) planCompaction() ([]fileNum, fileNum) {
 	efn := n.entries.compaction()
 	sfn := n.snapshotCompaction()
 	stateFn := n.stateCompaction()
@@ -403,8 +424,29 @@ func (n *nodeIndex) compaction() []fileNum {
 	}
 	if maxObsoleteFileNum == fileNum(math.MaxUint64) ||
 		maxObsoleteFileNum == fileNum(0) {
-		return nil
+		return nil, 0
 	}
-	obsoleteEntries := n.entries.removeObsolete(maxObsoleteFileNum)
-	return obsoleteEntries
+	return n.entries.obsoleteFileNums(maxObsoleteFileNum), maxObsoleteFileNum
+}
+
+// commitCompaction prunes obsolete entry index entries after the deletion of
+// files up to maxObsoleteFileNum has been durably committed to the MANIFEST.
+// It is a pure in-memory operation: because the files are already gone from
+// the committed version, dropping their index entries can never make the
+// in-memory view point at a missing file. Repeated calls are harmless as the
+// entries are removed only once.
+func (n *nodeIndex) commitCompaction(maxObsoleteFileNum fileNum) {
+	if maxObsoleteFileNum == 0 {
+		return
+	}
+	n.entries.removeObsolete(maxObsoleteFileNum)
+}
+
+// compaction returns the files that can be removed for the current index
+// state. It is retained for callers that only need the planning result; the
+// compaction path itself uses planCompaction/commitCompaction so that the
+// in-memory index is not pruned before the MANIFEST commit is durable.
+func (n *nodeIndex) compaction() []fileNum {
+	obsolete, _ := n.planCompaction()
+	return obsolete
 }

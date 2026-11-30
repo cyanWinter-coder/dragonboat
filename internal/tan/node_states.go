@@ -17,7 +17,9 @@ package tan
 import (
 	"bufio"
 	"bytes"
+	"io"
 
+	"github.com/cockroachdb/errors"
 	"github.com/lni/dragonboat/v4/raftio"
 	pb "github.com/lni/dragonboat/v4/raftpb"
 	"github.com/lni/vfs"
@@ -275,4 +277,153 @@ func (s *nodeStates) getObsolete(fns []fileNum) []fileNum {
 		}
 	}
 	return result
+}
+
+// getObsoleteExcept returns the input file numbers that no node index other
+// than skip still references. Unlike getObsolete, the node driving the
+// compaction (skip) is excluded from the in-use check: its entries covering
+// these files are about to be pruned once the MANIFEST commit is durable, so
+// counting them as in-use would make every compaction a no-op. All other
+// nodes still provide the safety barrier against deleting a shared log that
+// another node's entries, snapshot or state need.
+func (s *nodeStates) getObsoleteExcept(skip *nodeIndex, fns []fileNum) []fileNum {
+	var result []fileNum
+	for _, fn := range fns {
+		inUse := false
+		for _, index := range s.indexes {
+			if index == skip {
+				continue
+			}
+			if index.fileInUse(fn) {
+				inUse = true
+				break
+			}
+		}
+		if !inUse {
+			result = append(result, fn)
+		}
+	}
+	return result
+}
+
+// validateIndexFile reports whether the index file identified by fn can be
+// trusted during startup recovery. An index range is accepted only when all of
+// the following hold:
+//
+//  1. the index file itself exists and passes the record level CRC checks
+//     performed while decoding it (a torn or tampered file fails here),
+//  2. every indexEntry it contains points at a log file that exists,
+//  3. each referenced log file can be opened and its record at the indexed
+//     position passes the WAL record CRC check, proving the index still
+//     matches the actual on-disk log data.
+//
+// Note that an index file N may legitimately address records in older log
+// files: the latest snapshot and state entries are carried in every index
+// file written afterwards even when those records live in an earlier log.
+// Any failure means the index range is rejected. The caller is responsible
+// for rebuilding the index from its log when possible, or treating the file
+// as an orphan when the log itself is gone.
+func (s *nodeStates) validateIndexFile(dirname string,
+	fn fileNum, fs vfs.FS) error {
+	indexName := makeFilename(fs, dirname, fileTypeIndex, fn)
+	indexFile, err := fs.Open(indexName)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		err = firstError(err, indexFile.Close())
+	}()
+	// Decode into a throwaway nodeStates so a corrupt file can never partially
+	// populate the authoritative in-memory indexes. The record reader verifies
+	// the CRC of every chunk it reads.
+	probe := newNodeStates()
+	if err := probe.load(dirname, fn, fs); err != nil {
+		return err
+	}
+	// Collect every index entry across all node indexes (regular entries plus
+	// the latest snapshot and state records), grouped by the log they address.
+	entriesByLog := make(map[fileNum][]indexEntry)
+	for _, nodeIndex := range probe.indexes {
+		for _, ie := range nodeIndex.entries.entries {
+			entriesByLog[ie.fileNum] = append(entriesByLog[ie.fileNum], ie)
+		}
+		if !nodeIndex.snapshot.empty() {
+			entriesByLog[nodeIndex.snapshot.fileNum] =
+				append(entriesByLog[nodeIndex.snapshot.fileNum], nodeIndex.snapshot)
+		}
+		if !nodeIndex.state.empty() {
+			entriesByLog[nodeIndex.state.fileNum] =
+				append(entriesByLog[nodeIndex.state.fileNum], nodeIndex.state)
+		}
+	}
+	// Each referenced log file is opened once and every index entry that
+	// addresses it is verified against its actual on-disk record.
+	verifiedLogs := make(map[fileNum]vfs.File)
+	defer func() {
+		for _, f := range verifiedLogs {
+			err = firstError(err, f.Close())
+		}
+	}()
+	for logNum, entries := range entriesByLog {
+		logName := makeFilename(fs, dirname, fileTypeLog, logNum)
+		logFile, openErr := fs.Open(logName)
+		if openErr != nil {
+			return openErr
+		}
+		verifiedLogs[logNum] = logFile
+		if vErr := verifyLogRecords(logFile, logNum, entries); vErr != nil {
+			return vErr
+		}
+	}
+	return nil
+}
+
+// verifyLogRecords reads every index entry addressing log fn from f in full
+// and relies on the WAL reader's per-chunk CRC checks plus a final pb.Update
+// decode to prove the index still matches the on-disk log. Reading the whole
+// referenced region in order avoids seeking on filesystems whose Seek does
+// not support absolute repositioning, and tolerates the zeroed preallocation
+// tail (which surfaces as a clean io.EOF, not a CRC error).
+func verifyLogRecords(f vfs.File, fn fileNum, entries []indexEntry) error {
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	r := newReader(f, fn)
+	byPos := make(map[int64]indexEntry)
+	for _, ie := range entries {
+		if ie.fileNum == fn {
+			byPos[ie.pos] = ie
+		}
+	}
+	for {
+		offset := r.offset()
+		rec, err := r.next()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			// A zeroed preallocation tail or a torn final chunk is reported by
+			// the record reader; nothing after it is addressable by a valid
+			// index entry, so reaching it means verification is complete.
+			if IsInvalidRecord(err) {
+				return nil
+			}
+			return errors.Wrapf(err, "log %d failed CRC while validating index", fn)
+		}
+		if _, tracked := byPos[offset]; !tracked {
+			// Drain records the index does not point at without buffering.
+			if _, err := io.Copy(io.Discard, rec); err != nil {
+				return err
+			}
+			continue
+		}
+		data, err := io.ReadAll(rec)
+		if err != nil {
+			return errors.Wrapf(err, "log %d has a truncated indexed record", fn)
+		}
+		var update pb.Update
+		if err := update.Unmarshal(data); err != nil {
+			return errors.Wrapf(err, "log %d index points at corrupt data", fn)
+		}
+	}
 }

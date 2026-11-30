@@ -148,11 +148,28 @@ func TestRemovedEntriesMultiplexedLogSetup(t *testing.T) {
 	require.NoError(t, ldb.RemoveEntriesTo(1, 1, 32))
 	current = db.mu.versions.currentVersion()
 	require.Equal(t, fileCount, len(current.files))
-	// this should trigger log compaction
+	// this triggers log compaction for shard 17. Both nodes share the same
+	// physical logs and every log file still holds shard 17 entries that are
+	// not covered by its own compaction watermark, so no shared log may be
+	// deleted. Deleting them would make shard 17's surviving index entries
+	// point at missing files. The previous implementation got this wrong and
+	// dropped the shared logs anyway.
 	require.NoError(t, ldb.RemoveEntriesTo(17, 1, 48))
 	current = db.mu.versions.currentVersion()
-	// a log file and an empty log file just created by the last switchToNewLog
-	require.Equal(t, 2, len(current.files))
+	require.Equal(t, fileCount, len(current.files))
+	// shard 17's in-memory index must still describe every surviving entry
+	// range, including the entries above its own compaction watermark.
+	node17 := db.mu.nodeStates.getIndex(17, 1)
+	require.Equal(t, uint64(16), node17.entries.size())
+	last := node17.entries.last()
+	require.Equal(t, uint64(46), last.start)
+	require.Equal(t, uint64(48), last.end)
+	// entries at or below the compaction watermark are hidden by the read
+	// path, while the files backing later entries are all still present.
+	var entries []pb.Entry
+	entries, _, err = db.getEntries(17, 1, entries, 0, 46, 49, math.MaxUint64)
+	require.NoError(t, err)
+	require.Equal(t, 0, len(entries))
 }
 
 func TestRemoveAll(t *testing.T) {

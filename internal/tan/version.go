@@ -19,11 +19,10 @@
 package tan
 
 import (
-	"bytes"
 	"sync"
 	"sync/atomic"
 
-	"github.com/cockroachdb/errors"
+	"github.com/cockroachdb/errors/oserror"
 	"github.com/lni/vfs"
 )
 
@@ -133,21 +132,24 @@ func (v *version) unrefFiles() []*fileMetadata {
 }
 
 // checkConsistency checks that all of the files listed in the version exist
-func (v *version) checkConsistency(dirname string, fs vfs.FS) error {
-	var buf bytes.Buffer
-	var args []interface{}
+// and returns the file numbers of any listed log files that are missing on
+// disk. A non-empty result means the previous process crashed after committing
+// a deletion to the MANIFEST but before (or while) physically removing the
+// files; the caller is expected to reconcile the committed version rather than
+// treating this as a fatal corruption.
+func (v *version) checkConsistency(dirname string, fs vfs.FS) ([]fileNum, error) {
+	var missing []fileNum
 	for fileNum := range v.files {
 		path := makeFilename(fs, dirname, fileTypeLog, fileNum)
 		if _, err := fs.Stat(path); err != nil {
-			buf.WriteString("%s: %v\n")
-			args = append(args, errors.Safe(fileNum), err)
-			continue
+			if oserror.IsNotExist(err) {
+				missing = append(missing, fileNum)
+				continue
+			}
+			return nil, err
 		}
 	}
-	if buf.Len() == 0 {
-		return nil
-	}
-	return errors.Errorf(buf.String(), args...)
+	return missing, nil
 }
 
 // versionList holds a list of versions. The versions are ordered from oldest
