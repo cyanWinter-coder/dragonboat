@@ -495,6 +495,78 @@ func TestWitnessSnapshotCanBeHandled(t *testing.T) {
 	runChunkTest(t, fn, fs)
 }
 
+func TestDuplicateChunkWillBeRejected(t *testing.T) {
+	fn := func(t *testing.T, chunks *Chunk, handler *testMessageHandler) {
+		inputs := getTestChunk()
+		chunks.validate = false
+		assert.True(t, chunks.addLocked(inputs[0]))
+		assert.True(t, chunks.addLocked(inputs[1]))
+		key := chunkKey(inputs[0])
+		td := chunks.tracked[key]
+		next := td.next
+		// add the same chunk again, it must be rejected as a duplicate
+		assert.False(t, chunks.addLocked(inputs[1]))
+		td = chunks.tracked[key]
+		assert.Equal(t, next, td.next)
+		assert.True(t, chunks.addLocked(inputs[2]))
+	}
+	fs := vfs.GetTestFS()
+	runChunkTest(t, fn, fs)
+}
+
+func TestSnapshotWithMismatchedTotalSizeWillBeRejected(t *testing.T) {
+	fn := func(t *testing.T, chunks *Chunk, handler *testMessageHandler) {
+		inputs := getTestChunk()
+		chunks.validate = false
+		// declare a total size different from the actual total data length
+		for idx := range inputs {
+			inputs[idx].FileSize = 10*rsm.HeaderSize + 1
+		}
+		for idx, c := range inputs {
+			if idx == len(inputs)-1 {
+				assert.False(t, chunks.addLocked(c))
+			} else {
+				assert.True(t, chunks.addLocked(c))
+			}
+		}
+		// the incomplete snapshot is not published, its uncommitted temp
+		// files are removed
+		_, ok := chunks.tracked[chunkKey(inputs[0])]
+		assert.False(t, ok)
+		assert.False(t, hasSnapshotTempFile(chunks, inputs[0]))
+		assert.Equal(t, uint64(0), handler.getSnapshotCount(100, 2))
+		env := chunks.getEnv(inputs[0])
+		_, err := chunks.fs.Stat(env.GetFinalDir())
+		assert.True(t, vfs.IsNotExist(err))
+	}
+	fs := vfs.GetTestFS()
+	runChunkTest(t, fn, fs)
+}
+
+func TestSnapshotWithTruncatedLastChunkWillBeRejected(t *testing.T) {
+	fn := func(t *testing.T, chunks *Chunk, handler *testMessageHandler) {
+		inputs := getTestChunk()
+		chunks.validate = false
+		// truncate the last chunk so the received total length no longer
+		// matches the declared file size
+		last := len(inputs) - 1
+		inputs[last].Data = inputs[last].Data[:rsm.HeaderSize/2]
+		for idx, c := range inputs {
+			if idx == last {
+				assert.False(t, chunks.addLocked(c))
+			} else {
+				assert.True(t, chunks.addLocked(c))
+			}
+		}
+		_, ok := chunks.tracked[chunkKey(inputs[0])]
+		assert.False(t, ok)
+		assert.False(t, hasSnapshotTempFile(chunks, inputs[0]))
+		assert.Equal(t, uint64(0), handler.getSnapshotCount(100, 2))
+	}
+	fs := vfs.GetTestFS()
+	runChunkTest(t, fn, fs)
+}
+
 func TestSnapshotRecordWithoutExternalFilesCanBeSplitIntoChunk(t *testing.T) {
 	fs := vfs.GetTestFS()
 	ss := pb.Snapshot{

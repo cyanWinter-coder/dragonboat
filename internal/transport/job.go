@@ -28,6 +28,12 @@ import (
 
 const (
 	streamingChanLength = 4
+	// snapshotChunkWindowSize is the max number of snapshot chunks that can
+	// be buffered in memory by each saved snapshot transmission session. the
+	// next chunk is only read from disk when there is a free slot in this
+	// bounded window, how fast chunks can be sent to the receiver thus drives
+	// how fast chunks are read from disk.
+	snapshotChunkWindowSize = 4
 )
 
 var (
@@ -77,6 +83,7 @@ type job struct {
 	completed    chan struct{}
 	stopc        chan struct{}
 	failed       chan struct{}
+	done         chan struct{}
 	deploymentID uint64
 	replicaID    uint64
 	shardID      uint64
@@ -85,7 +92,7 @@ type job struct {
 
 func newJob(ctx context.Context,
 	shardID uint64, replicaID uint64,
-	did uint64, streaming bool, sz int, transport raftio.ITransport,
+	did uint64, streaming bool, transport raftio.ITransport,
 	stopc chan struct{}, fs vfs.IFS) *job {
 	j := &job{
 		shardID:      shardID,
@@ -97,13 +104,14 @@ func newJob(ctx context.Context,
 		stopc:        stopc,
 		failed:       make(chan struct{}),
 		completed:    make(chan struct{}),
+		done:         make(chan struct{}),
 		fs:           fs,
 	}
 	var chsz int
 	if streaming {
 		chsz = streamingChanLength
 	} else {
-		chsz = sz
+		chsz = snapshotChunkWindowSize
 	}
 	j.ch = make(chan pb.Chunk, chsz)
 	return j
@@ -125,12 +133,28 @@ func (j *job) connect(addr string) error {
 	return nil
 }
 
+// addSnapshot is the producer loop of a saved snapshot transmission session.
+// it reads chunk data from disk and pushes them into the bounded window
+// channel j.ch. as the window is bounded, the next chunk is only read from
+// disk when the receiver has made enough progress to free up a window slot.
+// it returns once all chunks are pushed into the window channel, or when the
+// session is cancelled or no longer active.
 func (j *job) addSnapshot(chunks []pb.Chunk) {
-	if len(chunks) != cap(j.ch) {
-		plog.Panicf("cap of ch is %d, want %d", cap(j.ch), len(chunks))
-	}
 	for _, chunk := range chunks {
-		j.ch <- chunk
+		if !chunk.Witness {
+			data, err := loadChunkData(chunk, nil, j.fs)
+			if err != nil {
+				panicNow(err)
+			}
+			chunk.Data = data
+		}
+		select {
+		case j.ch <- chunk:
+		case <-j.done:
+			return
+		case <-j.stopc:
+			return
+		}
 	}
 }
 
@@ -154,6 +178,8 @@ func (j *job) AddChunk(chunk pb.Chunk) (bool, bool) {
 	case <-j.failed:
 		plog.Warningf("stream snapshot to %s failed", dn(j.shardID, j.replicaID))
 		return false, false
+	case <-j.done:
+		return false, true
 	case <-j.stopc:
 		return false, true
 	}
@@ -179,7 +205,10 @@ func (j *job) streamSnapshot() error {
 		case <-j.stopc:
 			plog.Warningf("stream snapshot to %s stopped", dn(j.shardID, j.replicaID))
 			return ErrStopped
-		case chunk := <-j.ch:
+		case chunk, ok := <-j.ch:
+			if !ok {
+				return ErrStreamSnapshot
+			}
 			chunk.DeploymentId = j.deploymentID
 			if chunk.IsPoisonChunk() {
 				return ErrStreamSnapshot
@@ -199,51 +228,30 @@ func (j *job) streamSnapshot() error {
 	}
 }
 
+// sendSnapshot is the consumer loop of a saved snapshot transmission session,
+// it sends chunks made available in the bounded window channel j.ch to the
+// remote node in their chunk id order.
 func (j *job) sendSnapshot() error {
-	chunks := make([]pb.Chunk, 0)
 	for {
 		select {
 		case <-j.stopc:
 			return ErrStopped
-		case chunk := <-j.ch:
-			if len(chunks) == 0 && chunk.ChunkId != 0 {
-				panic("chunk alignment error")
+		case chunk, ok := <-j.ch:
+			if !ok {
+				return ErrStopped
 			}
-			chunks = append(chunks, chunk)
-			if chunk.ChunkId+1 == chunk.ChunkCount {
-				return j.sendChunks(chunks)
+			chunk.DeploymentId = j.deploymentID
+			if err := j.sendChunk(chunk, j.conn); err != nil {
+				return err
+			}
+			if f := j.postSend.Load(); f != nil {
+				f.(func(pb.Chunk))(chunk)
+			}
+			if chunk.IsLastChunk() {
+				return nil
 			}
 		}
 	}
-}
-
-func (j *job) sendChunks(chunks []pb.Chunk) error {
-	chunkData := make([]byte, snapshotChunkSize)
-	for _, chunk := range chunks {
-		select {
-		case <-j.stopc:
-			return ErrStopped
-		default:
-		}
-		chunk.DeploymentId = j.deploymentID
-		if !chunk.Witness {
-			// TODO: add a test for such error
-			// TODO: add a test to show that failed sendChunks for other reasons will
-			// 			 be reported
-			data, err := loadChunkData(chunk, chunkData, j.fs)
-			if err != nil {
-				panicNow(err)
-			}
-			chunk.Data = data
-		}
-		if err := j.sendChunk(chunk, j.conn); err != nil {
-			return err
-		}
-		if f := j.postSend.Load(); f != nil {
-			f.(func(pb.Chunk))(chunk)
-		}
-	}
-	return nil
 }
 
 func (j *job) sendChunk(c pb.Chunk,

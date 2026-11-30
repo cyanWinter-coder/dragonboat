@@ -80,7 +80,7 @@ func (t *Transport) getStreamSink(shardID uint64, replicaID uint64) *Sink {
 		return nil
 	}
 	key := raftio.GetNodeInfo(shardID, replicaID)
-	if job := t.createJob(key, addr, true, 0); job != nil {
+	if job := t.createJob(key, addr, true); job != nil {
 		shutdown := func() {
 			atomic.AddUint64(&t.jobs, ^uint64(0))
 		}
@@ -123,7 +123,7 @@ func (t *Transport) doSendSnapshot(m pb.Message) bool {
 		return false
 	}
 	key := raftio.GetNodeInfo(shardID, toReplicaID)
-	job := t.createJob(key, addr, false, len(chunks))
+	job := t.createJob(key, addr, false)
 	if job == nil {
 		return false
 	}
@@ -137,25 +137,32 @@ func (t *Transport) doSendSnapshot(m pb.Message) bool {
 		t.processSnapshot(job, addr)
 		shutdown()
 	})
-	job.addSnapshot(chunks)
+	// run the producer in its own worker, it keeps reading chunk data from
+	// disk as long as there is free slot in the job's bounded chunk window
+	t.stopper.RunWorker(func() {
+		job.addSnapshot(chunks)
+	})
 	return true
 }
 
 func (t *Transport) createJob(key raftio.NodeInfo,
-	addr string, streaming bool, sz int) *job {
+	addr string, streaming bool) *job {
 	if v := atomic.AddUint64(&t.jobs, 1); v > maxConnectionCount {
 		r := atomic.AddUint64(&t.jobs, ^uint64(0))
 		plog.Warningf("job count is rate limited %d", r)
 		return nil
 	}
 	job := newJob(t.ctx, key.ShardID, key.ReplicaID, t.nhConfig.GetDeploymentID(),
-		streaming, sz, t.trans, t.stopper.ShouldStop(), t.fs)
+		streaming, t.trans, t.stopper.ShouldStop(), t.fs)
 	job.postSend = t.postSend
 	job.preSend = t.preSend
 	return job
 }
 
 func (t *Transport) processSnapshot(c *job, addr string) {
+	// close the done channel to notify the producer that the transmission
+	// session has been closed, cancelled or failed
+	defer close(c.done)
 	breaker := t.GetCircuitBreaker(addr)
 	successes := breaker.Successes()
 	consecFailures := breaker.ConsecFailures()

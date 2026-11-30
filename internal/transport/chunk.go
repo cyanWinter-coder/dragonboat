@@ -291,6 +291,11 @@ func (c *Chunk) addLocked(chunk pb.Chunk) bool {
 				return false
 			}
 		}
+		if !c.verifySnapshotSize(chunk, td) {
+			plog.Warningf("dropped an incomplete snapshot %s", key)
+			c.removeTempDir(chunk)
+			return false
+		}
 		if err := c.finalize(chunk, td); err != nil {
 			c.removeTempDir(chunk)
 			if !errors.Is(err, ErrSnapshotOutOfDate) {
@@ -352,6 +357,38 @@ func (c *Chunk) save(chunk pb.Chunk) (err error) {
 func (c *Chunk) getEnv(chunk pb.Chunk) server.SSEnv {
 	return server.NewSSEnv(c.dir, chunk.ShardID, chunk.ReplicaID,
 		chunk.Index, chunk.From, server.ReceivingMode, c.fs)
+}
+
+// verifySnapshotSize verifies that each received file of the snapshot has
+// the exact total length declared by the sender. files with no declared
+// size, e.g. the snapshot file of a streamed snapshot, are not checked here,
+// their integrity is protected by the snapshot validator instead.
+func (c *Chunk) verifySnapshotSize(chunk pb.Chunk, td *tracked) bool {
+	env := c.getEnv(chunk)
+	files := make([]*pb.SnapshotFile, 0, len(td.files)+1)
+	files = append(files, &pb.SnapshotFile{
+		Filepath: td.first.Filepath,
+		FileSize: td.first.FileSize,
+	})
+	files = append(files, td.files...)
+	for _, f := range files {
+		if f.FileSize == 0 {
+			continue
+		}
+		fn := c.fs.PathBase(f.Filepath)
+		fp := c.fs.PathJoin(env.GetTempDir(), fn)
+		fi, err := c.fs.Stat(fp)
+		if err != nil {
+			plog.Errorf("failed to stat %s, %v", fp, err)
+			return false
+		}
+		if uint64(fi.Size()) != f.FileSize {
+			plog.Errorf("%s size mismatch, got %d, want %d",
+				fp, fi.Size(), f.FileSize)
+			return false
+		}
+	}
+	return true
 }
 
 func (c *Chunk) finalize(chunk pb.Chunk, td *tracked) error {
