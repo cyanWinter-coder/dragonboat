@@ -50,13 +50,21 @@ func (ds *SessionManager) UpdateRespondedTo(session *Session,
 
 // RegisterClientID registers a new client, it returns the input client id
 // if it is previously unknown, or 0 when the client has already been
-// registered.
+// registered. A client id retained as a tombstone of a departed session can
+// not be registered again, this prevents the series IDs of the departed
+// session from being reused by a new session before all of its responded
+// results are confirmed to be no longer needed.
 func (ds *SessionManager) RegisterClientID(clientID uint64) sm.Result {
 	es, ok := ds.lru.getSession(RaftClientID(clientID))
 	if ok {
 		if es.ClientID != RaftClientID(clientID) {
 			plog.Panicf("returned an expected session, got id %d, want %d",
 				es.ClientID, clientID)
+		}
+		if es.Departed {
+			plog.Warningf("client ID %d retained as tombstone, "+
+				"re-registration refused", clientID)
+			return sm.Result{}
 		}
 		plog.Warningf("client ID %d already exist", clientID)
 		return sm.Result{}
@@ -68,21 +76,26 @@ func (ds *SessionManager) RegisterClientID(clientID uint64) sm.Result {
 
 // UnregisterClientID removes the specified client session from the system.
 // It returns the client id if the client is successfully removed, or 0
-// if the client session does not exist.
-func (ds *SessionManager) UnregisterClientID(clientID uint64) sm.Result {
+// if the client session does not exist. The removed session is retained as
+// a tombstone for identifying late arriving duplicated requests, responses
+// with series IDs not greater than respondedTo have been confirmed by the
+// client, they are cleared immediately.
+func (ds *SessionManager) UnregisterClientID(clientID uint64,
+	respondedTo uint64) sm.Result {
 	es, ok := ds.lru.getSession(RaftClientID(clientID))
-	if !ok {
+	if !ok || es.Departed {
 		return sm.Result{}
 	}
 	if es.ClientID != RaftClientID(clientID) {
 		plog.Panicf("returned an expected session, got id %d, want %d",
 			es.ClientID, clientID)
 	}
-	ds.lru.delSession(RaftClientID(clientID))
+	ds.lru.departSession(RaftClientID(clientID), RaftSeriesID(respondedTo))
 	return sm.Result{Value: clientID}
 }
 
 // ClientRegistered returns whether the specified client exists in the system.
+// Departed sessions retained as tombstones are not considered as registered.
 func (ds *SessionManager) ClientRegistered(clientID uint64) (*Session, bool) {
 	es, ok := ds.lru.getSession(RaftClientID(clientID))
 	if ok {
@@ -90,8 +103,21 @@ func (ds *SessionManager) ClientRegistered(clientID uint64) (*Session, bool) {
 			plog.Panicf("returned an expected session, got id %d, want %d",
 				es.ClientID, clientID)
 		}
+		if es.Departed {
+			return nil, false
+		}
 	}
 	return es, ok
+}
+
+// DepartedSession returns the tombstone retained for the specified departed
+// client session, it returns false when no such tombstone exists.
+func (ds *SessionManager) DepartedSession(clientID uint64) (*Session, bool) {
+	es, ok := ds.lru.getSession(RaftClientID(clientID))
+	if ok && es.Departed {
+		return es, true
+	}
+	return nil, false
 }
 
 // UpdateRequired return a tuple of request result, responded before,

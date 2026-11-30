@@ -1280,7 +1280,12 @@ func TestSessionCanBeCreatedAndRemoved(t *testing.T) {
 		_, err = sm.Handle(batch, nil)
 		require.NoError(t, err)
 		require.Equal(t, index, sm.GetLastApplied())
-		_, ok = sessionManager.getSession(RaftClientID(clientID))
+		// the unregistered session is retained as a departed tombstone, it is
+		// no longer considered as registered
+		ts, ok := sessionManager.getSession(RaftClientID(clientID))
+		require.True(t, ok)
+		require.True(t, ts.Departed)
+		_, ok = sm.sessions.ClientRegistered(clientID)
 		require.False(t, ok)
 		require.Equal(t, clientID, nodeProxy.smResult.Value)
 	}
@@ -1416,6 +1421,151 @@ func TestRespondedUpdateWillNotBeAppliedTwice(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, e.Index, sm.GetLastApplied())
 		require.False(t, nodeProxy.applyUpdateInvoked)
+		require.Equal(t, storeCount, store.(*tests.KVTest).Count)
+	}
+	fs := vfs.GetTestFS()
+	runSMTest2(t, tf, fs)
+}
+
+func TestRetryCommittedRequestAfterSessionDepartedWillNotBeAppliedTwice(t *testing.T) {
+	tf := func(t *testing.T, sm *StateMachine, ds IManagedStateMachine,
+		nodeProxy *testNodeProxy, snapshotter *testSnapshotter,
+		store sm.IStateMachine) {
+		applySessionRegisterEntry(sm, 12345, 789)
+		batch := make([]Task, 0, 8)
+		_, err := sm.Handle(batch, nil)
+		require.NoError(t, err)
+		data := getTestKVData()
+		e := applyTestEntry(sm, 12345, 1, 790, 0, data)
+		_, err = sm.Handle(batch, nil)
+		require.NoError(t, err)
+		require.Equal(t, e.Index, sm.GetLastApplied())
+		require.Equal(t, uint64(len(data)), nodeProxy.smResult.Value)
+		storeCount := store.(*tests.KVTest).Count
+		// session expired before the client confirmed the result of series 1
+		applySessionUnregisterEntry(sm, 12345, 791)
+		_, err = sm.Handle(batch, nil)
+		require.NoError(t, err)
+		// response lost, client retries the already committed request, it
+		// must not be applied into the state machine again, the recorded
+		// result is returned from the retained tombstone
+		nodeProxy.applyUpdateInvoked = false
+		e = applyTestEntry(sm, 12345, 1, 792, 0, data)
+		_, err = sm.Handle(batch, nil)
+		require.NoError(t, err)
+		require.Equal(t, e.Index, sm.GetLastApplied())
+		require.True(t, nodeProxy.applyUpdateInvoked)
+		require.False(t, nodeProxy.rejected)
+		require.False(t, nodeProxy.ignored)
+		require.Equal(t, uint64(len(data)), nodeProxy.smResult.Value)
+		require.Equal(t, storeCount, store.(*tests.KVTest).Count)
+	}
+	fs := vfs.GetTestFS()
+	runSMTest2(t, tf, fs)
+}
+
+func TestRetryRespondedRequestAfterSessionDepartedWillBeIgnored(t *testing.T) {
+	tf := func(t *testing.T, sm *StateMachine, ds IManagedStateMachine,
+		nodeProxy *testNodeProxy, snapshotter *testSnapshotter,
+		store sm.IStateMachine) {
+		applySessionRegisterEntry(sm, 12345, 789)
+		batch := make([]Task, 0, 8)
+		_, err := sm.Handle(batch, nil)
+		require.NoError(t, err)
+		data := getTestKVData()
+		e := applyTestEntry(sm, 12345, 1, 790, 0, data)
+		_, err = sm.Handle(batch, nil)
+		require.NoError(t, err)
+		require.Equal(t, e.Index, sm.GetLastApplied())
+		storeCount := store.(*tests.KVTest).Count
+		// client confirmed the result of series 1, session then expired
+		e = pb.Entry{
+			ClientID:    12345,
+			SeriesID:    client.SeriesIDForUnregister,
+			Index:       791,
+			Term:        1,
+			RespondedTo: 1,
+		}
+		sm.taskQ.Add(Task{Entries: []pb.Entry{e}})
+		_, err = sm.Handle(batch, nil)
+		require.NoError(t, err)
+		// late arriving duplicated request already covered by the confirmed
+		// watermark of the retained tombstone, it is ignored
+		nodeProxy.applyUpdateInvoked = false
+		e = applyTestEntry(sm, 12345, 1, 792, 0, data)
+		_, err = sm.Handle(batch, nil)
+		require.NoError(t, err)
+		require.Equal(t, e.Index, sm.GetLastApplied())
+		require.False(t, nodeProxy.applyUpdateInvoked)
+		require.Equal(t, storeCount, store.(*tests.KVTest).Count)
+	}
+	fs := vfs.GetTestFS()
+	runSMTest2(t, tf, fs)
+}
+
+func TestUnknownRequestAfterSessionDepartedWillBeRejected(t *testing.T) {
+	tf := func(t *testing.T, sm *StateMachine, ds IManagedStateMachine,
+		nodeProxy *testNodeProxy, snapshotter *testSnapshotter,
+		store sm.IStateMachine) {
+		applySessionRegisterEntry(sm, 12345, 789)
+		batch := make([]Task, 0, 8)
+		_, err := sm.Handle(batch, nil)
+		require.NoError(t, err)
+		data := getTestKVData()
+		e := applyTestEntry(sm, 12345, 1, 790, 0, data)
+		_, err = sm.Handle(batch, nil)
+		require.NoError(t, err)
+		storeCount := store.(*tests.KVTest).Count
+		applySessionUnregisterEntry(sm, 12345, 791)
+		_, err = sm.Handle(batch, nil)
+		require.NoError(t, err)
+		// series 2 has never been responded, it is not a duplicated request,
+		// rejected as the session has already departed
+		e = applyTestEntry(sm, 12345, 2, 792, 0, data)
+		_, err = sm.Handle(batch, nil)
+		require.NoError(t, err)
+		require.Equal(t, e.Index, sm.GetLastApplied())
+		require.True(t, nodeProxy.rejected)
+		require.Equal(t, storeCount, store.(*tests.KVTest).Count)
+	}
+	fs := vfs.GetTestFS()
+	runSMTest2(t, tf, fs)
+}
+
+func TestReRegisterDepartedClientWillBeRefused(t *testing.T) {
+	tf := func(t *testing.T, sm *StateMachine, ds IManagedStateMachine,
+		nodeProxy *testNodeProxy, snapshotter *testSnapshotter,
+		store sm.IStateMachine) {
+		applySessionRegisterEntry(sm, 12345, 789)
+		batch := make([]Task, 0, 8)
+		_, err := sm.Handle(batch, nil)
+		require.NoError(t, err)
+		data := getTestKVData()
+		e := applyTestEntry(sm, 12345, 1, 790, 0, data)
+		_, err = sm.Handle(batch, nil)
+		require.NoError(t, err)
+		storeCount := store.(*tests.KVTest).Count
+		applySessionUnregisterEntry(sm, 12345, 791)
+		_, err = sm.Handle(batch, nil)
+		require.NoError(t, err)
+		// re-registering the departed client id is refused while its
+		// tombstone is retained, old series IDs thus can not be reused by
+		// a new session
+		applySessionRegisterEntry(sm, 12345, 792)
+		_, err = sm.Handle(batch, nil)
+		require.NoError(t, err)
+		require.Equal(t, uint64(0), nodeProxy.smResult.Value)
+		require.True(t, nodeProxy.rejected)
+		// the retried committed request is still identified by the retained
+		// tombstone, it is not applied into the state machine again
+		nodeProxy.applyUpdateInvoked = false
+		e = applyTestEntry(sm, 12345, 1, 793, 0, data)
+		_, err = sm.Handle(batch, nil)
+		require.NoError(t, err)
+		require.Equal(t, e.Index, sm.GetLastApplied())
+		require.True(t, nodeProxy.applyUpdateInvoked)
+		require.False(t, nodeProxy.rejected)
+		require.Equal(t, uint64(len(data)), nodeProxy.smResult.Value)
 		require.Equal(t, storeCount, store.(*tests.KVTest).Count)
 	}
 	fs := vfs.GetTestFS()

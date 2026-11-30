@@ -197,6 +197,109 @@ func TestLRUSessionCanBeSavedAndRestored(t *testing.T) {
 	}
 }
 
+func TestSessionWithUnconfirmedResponseWillNotBeEvicted(t *testing.T) {
+	m := newLRUSession(2)
+	for i := RaftClientID(0); i < 2; i++ {
+		s := newSession(i)
+		m.addSession(i, *s)
+	}
+	// client 0 has an unconfirmed response, it is the LRU target but must
+	// not be evicted as its response is still required for identifying late
+	// arriving duplicated requests
+	s, ok := m.getSession(RaftClientID(0))
+	require.True(t, ok, "session not found")
+	s.addResponse(RaftSeriesID(1), sm.Result{Value: 100})
+	// client 1 is the most recently used one
+	_, ok = m.getSession(RaftClientID(1))
+	require.True(t, ok, "session not found")
+	// adding a third session triggers eviction, client 0 is the LRU target
+	// but it is not safe to evict, the cache thus temporarily exceeds its
+	// size limit rather than deleting an entry still needed
+	s = newSession(RaftClientID(2))
+	m.addSession(RaftClientID(2), *s)
+	assert.Equal(t, 3, m.sessions.Len(), "unsafe session evicted")
+	s, ok = m.getSession(RaftClientID(0))
+	require.True(t, ok, "session with unconfirmed response evicted")
+	// once the client confirmed the response, the session becomes safe to
+	// evict. make client 0 the LRU target again and add another session to
+	// trigger the eviction
+	_, ok = m.getSession(RaftClientID(1))
+	require.True(t, ok, "session not found")
+	_, ok = m.getSession(RaftClientID(2))
+	require.True(t, ok, "session not found")
+	s.clearTo(RaftSeriesID(1))
+	s = newSession(RaftClientID(3))
+	m.addSession(RaftClientID(3), *s)
+	_, ok = m.getSession(RaftClientID(0))
+	assert.False(t, ok, "confirmed session not evicted")
+}
+
+func TestDepartedSessionIsRetainedUntilSafeToEvict(t *testing.T) {
+	m := newLRUSession(2)
+	for i := RaftClientID(0); i < 2; i++ {
+		s := newSession(i)
+		m.addSession(i, *s)
+	}
+	s, ok := m.getSession(RaftClientID(0))
+	require.True(t, ok, "session not found")
+	s.addResponse(RaftSeriesID(100), sm.Result{Value: 200})
+	m.departSession(RaftClientID(0), RaftSeriesID(99))
+	s, ok = m.getSession(RaftClientID(0))
+	require.True(t, ok, "departed session not retained")
+	assert.True(t, s.Departed, "session not marked as departed")
+	// departed session with unconfirmed response is not safe to evict
+	assert.False(t, s.safeToEvict(), "unexpected safe to evict result")
+	// trigger eviction by adding more sessions, the departed session must
+	// be retained as its unconfirmed response is still needed
+	for i := RaftClientID(2); i < 5; i++ {
+		s := newSession(i)
+		m.addSession(i, *s)
+	}
+	s, ok = m.getSession(RaftClientID(0))
+	require.True(t, ok, "departed session evicted before confirmed")
+	assert.True(t, s.Departed, "session not marked as departed")
+	// once all of its responses are confirmed, the tombstone is safe to
+	// evict. make the tombstone the LRU target again and add another
+	// session to trigger the eviction
+	for i := RaftClientID(2); i < 5; i++ {
+		_, ok = m.getSession(i)
+		require.True(t, ok, "session not found")
+	}
+	s.clearTo(RaftSeriesID(100))
+	assert.True(t, s.safeToEvict(), "unexpected safe to evict result")
+	s = newSession(RaftClientID(5))
+	m.addSession(RaftClientID(5), *s)
+	_, ok = m.getSession(RaftClientID(0))
+	assert.False(t, ok, "confirmed tombstone not evicted")
+}
+
+func TestDepartedSessionCanBeSavedAndRestored(t *testing.T) {
+	m := newLRUSession(10)
+	for i := RaftClientID(0); i < 3; i++ {
+		s := newSession(i)
+		m.addSession(i, *s)
+	}
+	s, ok := m.getSession(RaftClientID(1))
+	require.True(t, ok, "session not found")
+	s.addResponse(RaftSeriesID(7), sm.Result{Value: 700})
+	m.departSession(RaftClientID(1), RaftSeriesID(6))
+	snapshot := &bytes.Buffer{}
+	err := m.save(snapshot)
+	require.NoError(t, err, "save failed")
+	toRecover := bytes.NewBuffer(snapshot.Bytes())
+	restored := newLRUSession(5)
+	err = restored.load(toRecover, V2)
+	require.NoError(t, err, "load failed")
+	assert.Equal(t, m.getHash(), restored.getHash(), "hash mismatch")
+	s, ok = restored.getSession(RaftClientID(1))
+	require.True(t, ok, "departed session not restored")
+	assert.True(t, s.Departed, "departed flag not restored")
+	assert.Equal(t, RaftSeriesID(6), s.RespondedUpTo, "watermark not restored")
+	v, ok := s.getResponse(RaftSeriesID(7))
+	require.True(t, ok, "unconfirmed response not restored")
+	assert.Equal(t, uint64(700), v.Value, "unexpected response value")
+}
+
 func TestGetEmptyLRUSession(t *testing.T) {
 	s := newLRUSession(LRUMaxSessionCount)
 	buf := bytes.NewBuffer(make([]byte, 0))

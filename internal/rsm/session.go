@@ -50,6 +50,11 @@ type Session struct {
 	History       map[RaftSeriesID]sm.Result
 	ClientID      RaftClientID
 	RespondedUpTo RaftSeriesID
+	// Departed indicates that the session has been unregistered and is now
+	// retained as a tombstone for identifying late arriving duplicated
+	// requests. A departed session is no longer a live session, it is kept
+	// until all of its responded results have been confirmed by the client.
+	Departed bool
 }
 
 // v1session is the session type used in v1 snapshot format.
@@ -104,6 +109,26 @@ func (s *Session) clearTo(to RaftSeriesID) {
 
 func (s *Session) hasResponded(id RaftSeriesID) bool {
 	return id <= s.RespondedUpTo
+}
+
+// safeToEvict returns a boolean value indicating whether the session is
+// confirmed to be no longer needed. A session is safe to evict only when all
+// of its responded results have been confirmed by the client, i.e. nothing
+// is still required for identifying late arriving duplicated requests.
+func (s *Session) safeToEvict() bool {
+	return len(s.History) == 0
+}
+
+// depart marks the session as departed, responses already confirmed by the
+// client, i.e. those with series IDs not greater than respondedTo, are
+// cleared while the rest are retained as tombstones for late arriving
+// duplicated requests.
+func (s *Session) depart(respondedTo RaftSeriesID) {
+	if s.Departed {
+		panic("departing a departed session")
+	}
+	s.clearTo(respondedTo)
+	s.Departed = true
 }
 
 func (s *Session) save(writer io.Writer) error {

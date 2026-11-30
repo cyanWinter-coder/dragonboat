@@ -1041,7 +1041,7 @@ func (s *StateMachine) unregisterSession(e pb.Entry) sm.Result {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	defer s.setApplied(e.Index, e.Term)
-	return s.sessions.UnregisterClientID(e.ClientID)
+	return s.sessions.UnregisterClientID(e.ClientID, e.RespondedTo)
 }
 
 func (s *StateMachine) noop(e pb.Entry) {
@@ -1063,6 +1063,23 @@ func (s *StateMachine) update(e pb.Entry) (sm.Result, bool, bool, error) {
 	if !e.IsNoOPSession() {
 		session, ok = s.sessions.ClientRegistered(e.ClientID)
 		if !ok {
+			// the client session might have just expired, when a tombstone is
+			// retained for it, the tombstone and the client series ID together
+			// determine whether the request is a late arriving duplicate of an
+			// already committed request that must not be applied again.
+			if ts, ok := s.sessions.DepartedSession(e.ClientID); ok {
+				s.sessions.UpdateRespondedTo(ts, e.RespondedTo)
+				v, responded, toUpdate := s.sessions.UpdateRequired(ts, e.SeriesID)
+				if responded {
+					// already responded as confirmed by the client, ignore it
+					return sm.Result{}, true, false, nil
+				}
+				if !toUpdate {
+					// responded before but not confirmed by the client, return
+					// the recorded result again without updating the sm again
+					return v, false, false, nil
+				}
+			}
 			// client is expected to crash
 			return sm.Result{}, false, true, nil
 		}

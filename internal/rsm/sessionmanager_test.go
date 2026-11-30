@@ -34,13 +34,93 @@ func TestRegisteriAndUnregisterClient(t *testing.T) {
 	_, ok = sm.ClientRegistered(123)
 	assert.True(t, ok, "client not registered")
 	h2 := sm.GetSessionHash()
-	v := sm.UnregisterClientID(123)
+	v := sm.UnregisterClientID(123, 0)
 	assert.Equal(t, uint64(123), v.Value, "failed to unregister client")
 	_, ok = sm.ClientRegistered(123)
 	assert.False(t, ok, "still has client with client id 123")
+	// the departed session is retained as a tombstone
+	_, ok = sm.DepartedSession(123)
+	assert.True(t, ok, "tombstone not retained")
 	h3 := sm.GetSessionHash()
 	assert.NotEqual(t, h1, h2, "hash does not change")
-	assert.Equal(t, h1, h3, "hash unexpectedly changed")
+	assert.NotEqual(t, h1, h3, "tombstone not included in the hash")
+}
+
+func TestDepartedClientCanNotBeRegisteredAgain(t *testing.T) {
+	sm := NewSessionManager()
+	v := sm.RegisterClientID(123)
+	assert.Equal(t, uint64(123), v.Value, "failed to register client")
+	v = sm.UnregisterClientID(123, 0)
+	assert.Equal(t, uint64(123), v.Value, "failed to unregister client")
+	// re-registration is refused while the tombstone is retained, the series
+	// IDs of the departed session thus can not be reused by a new session
+	v = sm.RegisterClientID(123)
+	assert.Equal(t, uint64(0), v.Value, "departed client id re-registered")
+	_, ok := sm.ClientRegistered(123)
+	assert.False(t, ok, "departed client unexpectedly registered")
+	_, ok = sm.DepartedSession(123)
+	assert.True(t, ok, "tombstone not retained")
+}
+
+func TestUnregisterUnknownClientWillFail(t *testing.T) {
+	sm := NewSessionManager()
+	v := sm.UnregisterClientID(123, 0)
+	assert.Equal(t, uint64(0), v.Value, "unexpected result")
+	// unregistering an already departed session fails as well
+	sm.RegisterClientID(123)
+	v = sm.UnregisterClientID(123, 0)
+	assert.Equal(t, uint64(123), v.Value, "failed to unregister client")
+	v = sm.UnregisterClientID(123, 0)
+	assert.Equal(t, uint64(0), v.Value, "unexpected result")
+}
+
+func TestUnregisterClearsConfirmedResponses(t *testing.T) {
+	mgr := NewSessionManager()
+	mgr.RegisterClientID(123)
+	s, ok := mgr.ClientRegistered(123)
+	require.True(t, ok, "client not registered")
+	mgr.AddResponse(s, 1, sm.Result{Value: 100})
+	mgr.AddResponse(s, 2, sm.Result{Value: 200})
+	mgr.AddResponse(s, 3, sm.Result{Value: 300})
+	// client confirmed up to series id 2
+	v := mgr.UnregisterClientID(123, 2)
+	assert.Equal(t, uint64(123), v.Value, "failed to unregister client")
+	ts, ok := mgr.DepartedSession(123)
+	require.True(t, ok, "tombstone not retained")
+	// confirmed responses are cleared, unconfirmed ones are retained as
+	// tombstones for late arriving duplicated requests
+	assert.Equal(t, RaftSeriesID(2), ts.RespondedUpTo, "unexpected watermark")
+	assert.Equal(t, 1, len(ts.History), "confirmed responses not cleared")
+	_, ok = ts.getResponse(3)
+	assert.True(t, ok, "unconfirmed response not retained")
+}
+
+func TestTombstoneCanBeSavedAndRestored(t *testing.T) {
+	mgr1 := NewSessionManager()
+	mgr1.RegisterClientID(123)
+	s, ok := mgr1.ClientRegistered(123)
+	require.True(t, ok, "client not registered")
+	mgr1.AddResponse(s, 1, sm.Result{Value: 100})
+	mgr1.AddResponse(s, 2, sm.Result{Value: 200})
+	mgr1.UnregisterClientID(123, 1)
+	ss := &bytes.Buffer{}
+	err := mgr1.SaveSessions(ss)
+	require.NoError(t, err, "failed to save snapshot")
+	mgr2 := NewSessionManager()
+	err = mgr2.LoadSessions(bytes.NewBuffer(ss.Bytes()), V2)
+	require.NoError(t, err, "failed to restore snapshot")
+	assert.Equal(t, mgr1.GetSessionHash(), mgr2.GetSessionHash(), "hash mismatch")
+	_, ok = mgr2.ClientRegistered(123)
+	assert.False(t, ok, "departed client unexpectedly registered")
+	ts, ok := mgr2.DepartedSession(123)
+	require.True(t, ok, "tombstone not restored")
+	assert.Equal(t, RaftSeriesID(1), ts.RespondedUpTo, "unexpected watermark")
+	r, ok := ts.getResponse(2)
+	require.True(t, ok, "unconfirmed response not retained")
+	assert.Equal(t, uint64(200), r.Value, "unexpected response value")
+	// re-registration is still refused after the tombstone is restored
+	v := mgr2.RegisterClientID(123)
+	assert.Equal(t, uint64(0), v.Value, "departed client id re-registered")
 }
 
 func TestSessionSaveOrderWithEviction(t *testing.T) {

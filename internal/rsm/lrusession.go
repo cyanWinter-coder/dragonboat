@@ -72,6 +72,17 @@ func newLRUSession(size uint64) *lrusession {
 	rec.sessions.ShouldEvict = func(n int, k, v interface{}) bool {
 		if uint64(n) > rec.size {
 			clientID := k.(*RaftClientID)
+			session := v.(*Session)
+			if !session.safeToEvict() {
+				// the session still holds responded results not yet confirmed
+				// by the client, they are the tombstones required for
+				// identifying late arriving duplicated requests. such entries
+				// must be kept until the client confirmed safe watermark, the
+				// cache is thus allowed to temporarily exceed its size limit.
+				plog.Warningf("session with client id %d not evicted, "+
+					"unconfirmed responses retained", *clientID)
+				return false
+			}
 			plog.Warningf("session with client id %d evicted, overloaded", *clientID)
 			return true
 		}
@@ -186,10 +197,20 @@ func (rec *lrusession) getSessionLocked(key RaftClientID) (*Session, bool) {
 	return nil, ok
 }
 
-func (rec *lrusession) delSession(key RaftClientID) {
+// departSession marks the specified session as departed. The departed session
+// is retained as a tombstone for identifying late arriving duplicated
+// requests, responses already confirmed by the client, i.e. those with series
+// IDs not greater than respondedTo, are cleared as they are confirmed to be
+// no longer needed. The tombstone itself is evicted by the LRU policy only
+// when it is confirmed to be no longer needed.
+func (rec *lrusession) departSession(key RaftClientID, respondedTo RaftSeriesID) {
 	rec.Lock()
 	defer rec.Unlock()
-	rec.sessions.Del(&key)
+	s, ok := rec.getSessionLocked(key)
+	if !ok {
+		panic("departing an unknown session")
+	}
+	s.depart(respondedTo)
 }
 
 func (rec *lrusession) getHash() uint64 {
